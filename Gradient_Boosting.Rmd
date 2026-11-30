@@ -1,0 +1,527 @@
+---
+title: "Gradient boosting simple vs infinitésimal : prévision de la volatilité du Treasury 10 ans (H = 1)"
+subtitle: "Cible : |variation quotidienne| du DGS10, en points de base"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    code_folding: show
+    df_print: paged
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 4.8)
+```
+
+# Objectif et idée générale
+
+On veut **prévoir demain** la volatilité du taux à 10 ans, mesurée par $v_t = |\Delta \text{DGS10}_t|$ (valeur absolue de la variation quotidienne, en points de base).
+
+On compare trois familles de **gradient boosting** (référence : Dombry & Esstafa, 2024, *ESAIM: PS* 28, 227-257) :
+
+| Famille | Learner faible | Pas $\lambda$ | Idée |
+|---|---|---|---|
+| **(S1) Boosting simple, arbres** | arbres de profondeur 3 (`gbm`) | 0.1 et 0.01 | Le boosting « classique » |
+| **(S2) Boosting simple, linéaire** | ridge sur des *random Fourier features* | 1, 0.5, 0.1, 0.01 | Learner linéaire : le boosting a alors une **formule fermée** (Prop. 2.2) |
+| **(I) Boosting infinitésimal** | même learner linéaire | $\lambda \to 0$ | Limite continue du boosting (Prop. 2.6) : on ne règle plus que le « temps » $t = \lambda m$ |
+
+**Rappel du principe du boosting.** On part d'une prévision constante $F_0 = \bar y$. À chaque itération $m$ :
+
+1. on calcule les **résidus** $r = y - F_{m-1}(X)$ ;
+2. on ajuste un **learner faible** $h_m$ sur ces résidus ;
+3. on met à jour $F_m = F_{m-1} + \lambda\, h_m$, où $\lambda$ (le *shrinkage*) est un petit pas qui empêche de trop s'ajuster d'un coup.
+
+Le nombre d'itérations $M$ joue le rôle de régularisation (arrêt précoce) : trop peu → sous-apprentissage, trop → sur-apprentissage. On le choisit sur un échantillon de **validation**.
+
+> **Pourquoi comparer plusieurs $\lambda$ ?** Le résultat théorique de l'article dit que, quand $\lambda \to 0$ avec $t = \lambda m$ fixé, le boosting simple converge vers le boosting infinitésimal. On le vérifie numériquement à la fin (section 7).
+
+# Paramètres
+
+On regroupe tous les réglages au même endroit pour pouvoir les modifier sans toucher au reste du code.
+
+```{r params}
+library(gbm)   # boosting à arbres
+
+FILE   <- "Data Files/dgs10_clean.csv"   # fichier avec colonnes `date` et `v_abs`
+
+H      <- 1                       # horizon de prévision (en jours)
+D_VAL  <- as.Date("2013-01-01")   # début de la période de validation
+D_TEST <- as.Date("2019-01-01")   # début de la période de test
+SEED   <- 2026                    # graine : rend les résultats reproductibles
+
+M_RFF  <- 400        # nombre de random Fourier features (dimension du learner linéaire)
+NU_REL <- 0.05       # pénalité ridge relative : plus elle est grande, plus le learner est « faible »
+T_GRID <- 10^seq(-1, 5, length.out = 100)   # grille du « temps » t = lambda * m à tester
+
+LAMBDAS_LIN  <- c(1, 0.5, 0.1, 0.01)   # pas testés pour le boosting simple linéaire
+LAMBDAS_TREE <- c(0.1, 0.01)           # pas testés pour le boosting à arbres
+TMAX_TREE    <- 20                     # on entraîne M = TMAX_TREE / lambda arbres
+```
+
+**Pourquoi ces choix ?**
+
+* **Ridge relative** (`NU_REL`) : exprimer la pénalité en proportion de la plus grande valeur propre rend le réglage indépendant de l'échelle des données. Une pénalité forte rend le learner *faible*, ce qui est exactement ce que demande le boosting.
+* **Grille en $t = \lambda m$** : c'est la bonne variable commune. Deux boostings avec des $\lambda$ différents mais le même $t$ sont comparables (c'est le sens du théorème de convergence).
+* **`M = TMAX_TREE / lambda`** : plus $\lambda$ est petit, plus il faut d'arbres pour atteindre le même « temps » $t$.
+
+# Outils
+
+## Scores d'évaluation
+
+```{r scores}
+rmse  <- function(a, b) sqrt(mean((a - b)^2))   # erreur quadratique moyenne (critère principal)
+mae   <- function(a, b) mean(abs(a - b))        # erreur absolue moyenne (moins sensible aux pics)
+
+# R2 hors échantillon : gain par rapport à une prévision de référence (ici la moyenne).
+# > 0 : le modèle bat la référence ; < 0 : il fait pire.
+r2oos <- function(pred, y, bench) 1 - sum((y - pred)^2) / sum((y - bench)^2)
+
+scores <- function(pred, y, bench)
+  data.frame(RMSE = rmse(pred, y), MAE = mae(pred, y),
+             R2_oos = r2oos(pred, y, bench),
+             Correlation = if (diff(range(pred)) > 0) cor(pred, y) else NA)
+```
+
+* La **RMSE** sert à choisir les hyperparamètres et à classer les modèles.
+* Le **R² hors échantillon** a besoin d'une référence. On utilise la moyenne historique, qui **n'est pas un modèle comparé** ici : c'est seulement l'étalon pour mesurer le gain.
+* La corrélation est protégée par un `if` : une prévision constante n'a pas de corrélation définie.
+
+## Affichage des tableaux et des graphes
+
+```{r display}
+# Affiche un data.frame avec des chiffres significatifs raisonnables (rien n'est enregistré).
+show_table <- function(tab, title, digits = 4) {
+  out <- tab
+  # On n'arrondit que les vraies décimales (pas les effectifs ni les nombres d'itérations)
+  num <- vapply(out, function(x) is.numeric(x) && any(x != round(x), na.rm = TRUE), logical(1))
+  out[num] <- lapply(out[num], signif, digits = digits)
+  knitr::kable(out, caption = title)
+}
+
+# Prévision d'un modèle contre les valeurs réelles de la période de test
+plot_forecast <- function(dates_y, y, y_smooth, pred, title) {
+  par(mfrow = c(1, 1), mar = c(4, 4.5, 3, 1))
+  plot(dates_y, y, type = "l", col = "grey80", xlab = "",
+       ylab = "|variation quotidienne| (pb)", main = title)
+  lines(dates_y, y_smooth, col = "black", lwd = 1.5)
+  lines(dates_y, pred, col = "red", lwd = 1.3)
+  legend("topright", c("Réel (quotidien)", "Réel (moyenne 22 j centrée)", "Prévision"),
+         col = c("grey70", "black", "red"), lwd = c(1, 1.5, 1.3), bty = "n", cex = 0.85)
+}
+```
+
+La série quotidienne est très bruitée. On ajoute donc une **moyenne mobile centrée sur 22 jours** (≈ un mois de bourse) pour voir si la prévision suit le *niveau* de volatilité, ce qui est l'enjeu réel.
+
+# Données et variables explicatives
+
+```{r data}
+stopifnot(file.exists(FILE))   # message d'erreur clair si le fichier est introuvable
+dat   <- read.csv(FILE)
+dates <- as.Date(dat$date)
+v     <- as.numeric(dat$v_abs)  # la série de volatilité v_t
+```
+
+On construit les variables explicatives en n'utilisant **que le passé** (pas de fuite d'information du futur) :
+
+* les **5 derniers jours** $v_t, \dots, v_{t-4}$ : mémoire de court terme ;
+* des **moyennes glissantes sur 5, 22, 66 et 250 jours** (semaine, mois, trimestre, année) : mémoire de long terme.
+
+Cette structure s'inspire du modèle HAR, car la volatilité est persistante et se résume bien par des moyennes à plusieurs échelles. La **cible** est $v_{t+H}$.
+
+```{r make-dataset}
+make_dataset <- function(v, H = 1, nlag = 5, wins = c(5, 22, 66, 250)) {
+  n  <- length(v)
+  cs <- c(0, cumsum(v))             # sommes cumulées : moyenne glissante en O(n)
+  roll <- function(w) {
+    out <- rep(NA_real_, n)
+    i <- w:n
+    out[i] <- (cs[i + 1] - cs[i - w + 1]) / w
+    out
+  }
+  # lag k = valeur décalée de k jours (NA au début, faute d'historique)
+  lags <- sapply(0:(nlag - 1), function(k) c(rep(NA, k), v[1:(n - k)]))
+  X <- cbind(lags, sapply(wins, roll))
+  colnames(X) <- c(paste0("lag", 0:(nlag - 1)), paste0("ma", wins))
+  y <- c(v[(1 + H):n], rep(NA, H))  # cible : valeur H jours plus tard
+  list(X = X, y = y, t = seq_len(n),
+       ok = complete.cases(X) & !is.na(y))   # lignes utilisables (sans NA)
+}
+```
+
+# Découpage temporel : entraînement / validation / test
+
+```{r split}
+D  <- make_dataset(v, H)
+y  <- D$y
+iv <- which(dates >= D_VAL)[1]    # indice du début de la validation
+it <- which(dates >= D_TEST)[1]   # indice du début du test
+
+tr   <- D$ok & (D$t + H < iv)                  # entraînement (purgé)
+va   <- D$ok & D$t >= iv & (D$t + H < it)      # validation  (purgée)
+te   <- D$ok & D$t >= it                       # test
+trva <- tr | va                                # entraînement + validation (réentraînement final)
+
+y_te    <- y[te]
+d_te    <- dates[D$t[te] + H]                  # date de la valeur prévue (t + H)
+y_te_22 <- as.numeric(stats::filter(y_te, rep(1 / 22, 22), sides = 2))
+
+period <- function(idx) range(dates[D$t[idx]])
+show_table(
+  data.frame(
+    Echantillon = c("Entraînement", "Validation", "Test"),
+    n     = c(sum(tr), sum(va), sum(te)),
+    Debut = c(period(tr)[1], period(va)[1], period(te)[1]),
+    Fin   = c(period(tr)[2], period(va)[2], period(te)[2])),
+  "Découpage de l'échantillon (dates d'origine des prévisions)")
+```
+
+**Pourquoi ce découpage ?**
+
+* **Chronologique, jamais aléatoire** : en séries temporelles, mélanger les dates ferait « voir le futur » au modèle.
+* **Entraînement** : le modèle apprend. **Validation** : on choisit le nombre d'itérations (ou $t$). **Test** : évaluation finale, jamais utilisée pour le réglage.
+* **Purge** (`D$t + H < iv`) : la cible d'une observation est située $H$ jours plus tard. Sans purge, la cible des derniers points d'entraînement tomberait dans la période de validation, ce qui créerait une fuite d'information.
+* Après le choix des hyperparamètres, on **réentraîne sur entraînement + validation** (`trva`) pour utiliser un maximum de données récentes avant de prévoir le test.
+
+# Modèles de gradient boosting
+
+## Référence pour le R² (pas un modèle comparé)
+
+```{r bench}
+Xdf       <- as.data.frame(D$X)
+pred_mean <- rep(mean(y[trva]), sum(te))   # prévision constante = moyenne historique
+```
+
+## Le learner linéaire : random Fourier features + ridge
+
+Pour que le boosting ait une **formule explicite**, on prend un learner linéaire. Mais une régression linéaire simple sur 9 variables serait trop pauvre. On passe donc par les **random Fourier features** (RFF) :
+
+$$\phi(x) = \sqrt{2/m}\,\cos(W^\top x + b),\qquad W_{ij} \sim \mathcal N(0, 1/h^2),\ b \sim \mathcal U(0, 2\pi).$$
+
+Ces $m$ fonctions aléatoires **approximent un noyau gaussien** : le modèle reste linéaire en $\phi(x)$, mais devient non linéaire en $x$. La largeur $h$ est fixée par l'heuristique de la **médiane des distances** entre points (une règle classique, sans réglage supplémentaire).
+
+```{r rff-def}
+rff_map <- function(q, m, h)
+  list(W = matrix(rnorm(q * m, sd = 1 / h), q, m), b = runif(m, 0, 2 * pi), m = m)
+
+rff_phi <- function(X, rf)
+  sqrt(2 / rf$m) * cos(sweep(X %*% rf$W, 2, rf$b, "+"))
+```
+
+```{r rff-build}
+set.seed(SEED)
+
+# On standardise avec la moyenne et l'écart-type de l'ENTRAÎNEMENT uniquement
+# (utiliser tout l'échantillon laisserait fuiter de l'information du futur).
+mu_x <- colMeans(D$X[tr, ])
+sd_x <- apply(D$X[tr, ], 2, sd)
+Z    <- scale(D$X, center = mu_x, scale = sd_x)
+
+h   <- median(dist(Z[sample(which(tr), 500), ]))   # largeur du noyau (heuristique de la médiane)
+rf  <- rff_map(ncol(Z), M_RFF, h)
+Phi <- rff_phi(Z, rf)                              # matrice des features, une ligne par date
+```
+
+## Formule fermée du boosting linéaire (Prop. 2.2) et sa limite (Prop. 2.6)
+
+Le learner faible est une régression ridge, dont la matrice « chapeau » est $S = \Phi(\Phi^\top\Phi + \nu I)^{-1}\Phi^\top$. Avec la décomposition en valeurs singulières $\Phi = U D V^\top$, ses valeurs propres sont
+
+$$\mu_i = \frac{d_i^2}{d_i^2 + \nu} \in (0,1).$$
+
+À chaque itération, les résidus sont multipliés par $(I - \lambda S)$. Après $m$ itérations, tout se calcule **sans boucle** : les coefficients sont $\beta = V\,\mathrm{diag}(g_i/d_i)\,U^\top\tilde y$, où $g$ est un **filtre spectral** :
+
+| Boosting | Filtre $g_i$ |
+|---|---|
+| (S2) simple, pas $\lambda$, $m$ itérations | $1 - (1-\lambda\mu_i)^m$ |
+| (I) infinitésimal, « temps » $t$ | $1 - e^{-t\mu_i}$ |
+
+Le second est la limite du premier quand $\lambda \to 0$ avec $m = t/\lambda$ (car $(1-\lambda\mu)^{t/\lambda} \to e^{-t\mu}$). Le filtre agit comme une **régularisation douce** : les directions à forte valeur propre sont apprises vite, les autres tardivement. Arrêter tôt revient à ne pas apprendre le bruit.
+
+```{r inf-def}
+# Décomposition SVD, calculée UNE fois ; toutes les valeurs de t ou m en découlent à moindre coût.
+inf_boost_fit <- function(Phi, y, nu_rel = 0.05) {
+  s  <- svd(Phi)
+  nu <- nu_rel * s$d[1]^2                       # pénalité ridge, relative au plus grand d^2
+  list(V = s$v, d = s$d, nu = nu, mu = s$d^2 / (s$d^2 + nu),
+       ybar = mean(y), utilde = crossprod(s$u, y - mean(y)))   # y centré projeté sur U
+}
+
+# beta = V diag(g / d) U' ytilde, avec un filtre spectral g quelconque.
+# On écarte les directions de valeur singulière quasi nulle (division par ~0).
+beta_filter <- function(fit, g, tol = 1e-10) {
+  keep <- fit$d > tol * max(fit$d)
+  as.numeric(fit$V %*% (ifelse(keep, g / fit$d, 0) * fit$utilde))
+}
+
+beta_t        <- function(fit, t)         beta_filter(fit, 1 - exp(-t * fit$mu))                 # (I)
+beta_discrete <- function(fit, lambda, m) beta_filter(fit, 1 - (1 - lambda * fit$mu)^m)         # (S2)
+
+predict_beta <- function(fit, Phinew, beta) fit$ybar + as.numeric(Phinew %*% beta)
+
+# Degrés de liberté effectifs : complexité du modèle (1 pour la constante + somme des filtres)
+df_t        <- function(fit, t)         1 + sum(1 - exp(-t * fit$mu))
+df_discrete <- function(fit, lambda, m) 1 + sum(1 - (1 - lambda * fit$mu)^m)
+```
+
+On calcule deux SVD : une sur l'**entraînement** (pour choisir $t$ ou $m$ avec la validation) et une sur **entraînement + validation** (pour la prévision finale).
+
+```{r lin-fit}
+fit_tr   <- inf_boost_fit(Phi[tr, ],   y[tr],   NU_REL)
+fit_trva <- inf_boost_fit(Phi[trva, ], y[trva], NU_REL)
+Phi_te   <- Phi[te, ]
+```
+
+## (I) Boosting infinitésimal
+
+On cherche le temps $t^*$ qui minimise la RMSE de validation, puis on prévoit le test avec le modèle réentraîné.
+
+```{r inf-estim}
+err_inf <- sapply(T_GRID, function(t)
+  rmse(predict_beta(fit_tr, Phi[va, ], beta_t(fit_tr, t)), y[va]))
+
+t_opt    <- T_GRID[which.min(err_inf)]
+pred_inf <- predict_beta(fit_trva, Phi_te, beta_t(fit_trva, t_opt))
+```
+
+**Avantage de l'infinitésimal** : un seul hyperparamètre continu $t$, une seule SVD, et aucun pas $\lambda$ à choisir. Chaque point de la grille coûte un simple produit matriciel.
+
+## (S2) Boosting simple, learner linéaire
+
+Même démarche, mais pour chaque $\lambda$ on cherche le nombre d'itérations $m^*$. La grille en $m$ est déduite de la grille en $t$ ($m = t/\lambda$) pour que tous les $\lambda$ explorent la **même plage de « temps »**.
+
+```{r disc-estim}
+disc <- lapply(LAMBDAS_LIN, function(lam) {
+  m_grid <- unique(pmax(1, round(T_GRID / lam)))
+  err <- sapply(m_grid, function(m)
+    rmse(predict_beta(fit_tr, Phi[va, ], beta_discrete(fit_tr, lam, m)), y[va]))
+  m_opt <- m_grid[which.min(err)]
+  list(lambda = lam, m_grid = m_grid, err = err, m_opt = m_opt,
+       pred = predict_beta(fit_trva, Phi_te, beta_discrete(fit_trva, lam, m_opt)))
+})
+```
+
+## (S1) Boosting simple, arbres (`gbm`)
+
+Ici le learner faible est un **arbre de régression de profondeur 3** : pas de formule fermée, on utilise le vrai algorithme itératif. Réglages :
+
+* `interaction.depth = 3` : arbres petits, donc faibles ;
+* `bag.fraction = 0.5` : chaque arbre ne voit que la moitié des données (*stochastic gradient boosting*), ce qui réduit la variance ;
+* `n.minobsinnode = 20` : au moins 20 observations par feuille, pour éviter des feuilles trop spécifiques.
+
+Procédure : (1) entraîner $M = T_{max}/\lambda$ arbres sur l'entraînement ; (2) évaluer sur la validation le sous-modèle à $m$ arbres, sur une grille de 200 valeurs ; (3) garder le $m^*$ de plus faible RMSE ; (4) réentraîner avec $m^*$ arbres sur entraînement + validation.
+
+```{r tree-def}
+gb_trees <- function(Xtr, ytr, Xva, yva, Xtrva, ytrva, Xte, lambda,
+                     Tmax = 20, depth = 3, bag = 0.5, minobs = 20) {
+  M   <- round(Tmax / lambda)
+  mod <- gbm.fit(x = Xtr, y = ytr, distribution = "gaussian", n.trees = M,
+                 shrinkage = lambda, interaction.depth = depth,
+                 bag.fraction = bag, n.minobsinnode = minobs,
+                 keep.data = FALSE, verbose = FALSE)
+
+  # Un seul entraînement donne tous les sous-modèles à 1..M arbres : on les évalue sur une grille
+  grid  <- unique(round(seq(1, M, length.out = 200)))
+  Pva   <- predict(mod, Xva, n.trees = grid)
+  err   <- apply(Pva, 2, function(p) rmse(p, yva))
+  m_opt <- grid[which.min(err)]
+
+  # Réentraînement final sur entraînement + validation avec m* arbres
+  mod2  <- gbm.fit(x = Xtrva, y = ytrva, distribution = "gaussian", n.trees = m_opt,
+                   shrinkage = lambda, interaction.depth = depth,
+                   bag.fraction = bag, n.minobsinnode = minobs,
+                   keep.data = FALSE, verbose = FALSE)
+  list(lambda = lambda, grid = grid, err = err, m_opt = m_opt,
+       pred = as.numeric(predict(mod2, Xte, n.trees = m_opt)))
+}
+```
+
+```{r tree-estim}
+# Cette étape est la plus longue (surtout pour lambda = 0.01 : 2000 arbres)
+trees <- lapply(LAMBDAS_TREE, function(lam) {
+  set.seed(SEED + H)
+  gb_trees(Xdf[tr, ], y[tr], Xdf[va, ], y[va], Xdf[trva, ], y[trva], Xdf[te, ],
+           lam, Tmax = TMAX_TREE)
+})
+```
+
+## Hyperparamètres retenus sur la validation
+
+```{r tab-val}
+tab_val <- rbind(
+  do.call(rbind, lapply(trees, function(r) data.frame(
+    Modele = "Simple, arbres", lambda = r$lambda, m_opt = r$m_opt,
+    t = r$lambda * r$m_opt, df = NA, RMSE_val = min(r$err)))),
+  do.call(rbind, lapply(disc, function(d) data.frame(
+    Modele = "Simple, linéaire", lambda = d$lambda, m_opt = d$m_opt,
+    t = d$lambda * d$m_opt, df = df_discrete(fit_tr, d$lambda, d$m_opt),
+    RMSE_val = min(d$err)))),
+  data.frame(Modele = "Infinitésimal", lambda = 0, m_opt = NA, t = t_opt,
+             df = df_t(fit_tr, t_opt), RMSE_val = min(err_inf)))
+
+show_table(tab_val, "Hyperparamètres choisis sur la validation")
+```
+
+Colonnes :
+
+* `m_opt` est le nombre d'itérations choisi ;
+* `t = lambda * m_opt` est le « temps » équivalent, ce qui permet de comparer des $\lambda$ différents ;
+* `df` représente les degrés de liberté effectifs (complexité), non définis pour les arbres.
+
+Si la théorie est correcte, les $t$ des boostings linéaires doivent être **proches** les uns des autres et de celui de l'infinitésimal.
+
+# Résultats sur l'échantillon de test
+
+## Un graphe de prévision par modèle
+
+On regroupe tous les modèles dans une liste, ce qui permet de les traiter dans une seule boucle (scores et graphes).
+
+```{r models-list}
+model <- function(label, params, pred) list(label = label, params = params, pred = pred)
+
+models <- c(
+  lapply(trees, function(r) model(
+    sprintf("GB arbres, lambda = %g", r$lambda),
+    sprintf("M* = %d", as.integer(r$m_opt)), r$pred)),
+  lapply(disc, function(d) model(
+    sprintf("GB linéaire, lambda = %g", d$lambda),
+    sprintf("m* = %.0f", d$m_opt), d$pred)),
+  list(model("GB infinitésimal", sprintf("t* = %.3g", t_opt), pred_inf)))
+```
+
+```{r forecast-plots, fig.height=4.5}
+results <- vector("list", length(models))
+
+for (k in seq_along(models)) {
+  mod <- models[[k]]
+  results[[k]] <- data.frame(Modele = mod$label, Parametres = mod$params,
+                             scores(mod$pred, y_te, pred_mean))
+  plot_forecast(d_te, y_te, y_te_22, mod$pred,
+                sprintf("Prévision à 1 jour : %s (%s), RMSE = %.4f",
+                        mod$label, mod$params, rmse(mod$pred, y_te)))
+}
+```
+
+**Comment lire ces graphes :** la courbe rouge (prévision) doit suivre la courbe noire (niveau mensuel de volatilité). Elle ne peut pas reproduire les pics quotidiens, qui sont essentiellement imprévisibles. C'est normal et attendu.
+
+## Tableau comparatif
+
+```{r comparison}
+tab_test <- do.call(rbind, results)
+tab_test <- tab_test[order(tab_test$RMSE), ]          # classement du meilleur au pire
+tab_test <- data.frame(Rang = seq_len(nrow(tab_test)), tab_test)
+
+show_table(tab_test, "Comparaison sur le test (classée par RMSE)")
+```
+
+```{r comparison-plot, fig.height=5}
+par(mfrow = c(1, 1), mar = c(4.5, 14, 3, 1))
+barplot(rev(tab_test$R2_oos), names.arg = rev(tab_test$Modele), horiz = TRUE, las = 1,
+        xlab = "R2 hors échantillon (référence : moyenne)",
+        main = "Comparaison des modèles de boosting sur le test")
+```
+
+Les différences entre modèles sont souvent faibles : ce qui compte ici est de voir si le boosting infinitésimal **égale** le boosting simple (sans avoir à choisir $\lambda$), et si les learners linéaires et à arbres se comportent de façon comparable.
+
+# Diagnostics et vérifications
+
+```{r diag-cols}
+cols <- c("red", "orange", "darkgreen", "blue")
+```
+
+## Boosting linéaire : discret vs limite
+
+Les courbes en pointillés (valeurs de $\lambda$ décroissantes) doivent **se rapprocher de la courbe pleine** (infinitésimal) quand $\lambda$ diminue. C'est la convergence de la Prop. 2.6 observée sur la validation.
+
+```{r diag-lin}
+par(mfrow = c(1, 1), mar = c(4, 4.5, 3, 1))
+yl <- range(c(err_inf, unlist(lapply(disc, `[[`, "err"))), na.rm = TRUE)
+plot(log10(T_GRID), err_inf, type = "l", lwd = 2, ylim = yl,
+     xlab = "log10(t), t = lambda*m", ylab = "RMSE validation",
+     main = "Learner linéaire : discret vs limite")
+for (k in seq_along(disc))
+  lines(log10(disc[[k]]$lambda * disc[[k]]$m_grid), disc[[k]]$err, col = cols[k], lty = 2)
+abline(v = log10(t_opt), lty = 3)   # t* choisi
+legend("topright", c("lambda -> 0", paste0("lambda = ", LAMBDAS_LIN)),
+       col = c("black", cols), lwd = c(2, rep(1, 4)), lty = c(1, rep(2, 4)), cex = 0.8)
+```
+
+## Arbres : effet de $\lambda$
+
+On trace l'erreur de validation en fonction de $t = \lambda M$. La forme en « U » illustre le compromis biais/variance : l'erreur baisse (le modèle apprend), puis remonte (il sur-apprend). Le minimum indique où s'arrêter.
+
+```{r diag-trees}
+par(mfrow = c(1, 1), mar = c(4, 4.5, 3, 1))
+xl <- range(unlist(lapply(trees, function(r) log10(r$lambda * r$grid))))
+yl <- range(unlist(lapply(trees, `[[`, "err")))
+plot(xl, yl, type = "n", xlab = "log10(t), t = lambda*M", ylab = "RMSE validation",
+     main = "Arbres (gbm) : effet de lambda")
+for (k in seq_along(trees))
+  lines(log10(trees[[k]]$lambda * trees[[k]]$grid), trees[[k]]$err, col = cols[k])
+legend("topright", paste0("lambda = ", LAMBDAS_TREE),
+       col = cols[seq_along(trees)], lty = 1, cex = 0.8)
+```
+
+## Degrés de liberté du modèle infinitésimal
+
+$\mathrm{df}(t)$ mesure combien de directions le modèle a effectivement apprises. Il croît avec $t$ : plus on laisse le boosting tourner, plus le modèle est complexe. Le trait pointillé marque $t^*$, la complexité optimale.
+
+```{r diag-df}
+par(mfrow = c(1, 1), mar = c(4, 4.5, 3, 1))
+plot(log10(T_GRID), sapply(T_GRID, function(t) df_t(fit_tr, t)), type = "l",
+     xlab = "log10(t)", ylab = "df(t)", main = "Degrés de liberté (infinitésimal)")
+abline(v = log10(t_opt), lty = 3)
+```
+
+## Spectre de $S$
+
+Les valeurs propres $\mu_i$ du learner ridge sont triées de façon décroissante. Elles décroissent rapidement : quelques directions dominent, ce qui explique pourquoi arrêter tôt suffit à régulariser.
+
+```{r diag-spectre}
+par(mfrow = c(1, 1), mar = c(4, 4.5, 3, 1))
+plot(log10(fit_tr$mu), type = "l", xlab = "indice i", ylab = "log10(mu_i)",
+     main = "Spectre de S")
+```
+
+## Convergence discret → limite (Prop. 2.6)
+
+On fixe $t = t^*$ et on prend $m = \lfloor t^*/\lambda \rfloor$ pour des $\lambda$ de plus en plus petits. On mesure l'écart maximal entre la prévision du boosting simple et celle de la limite infinitésimale sur le test. Il doit **tendre vers 0** avec $\lambda$.
+
+```{r convergence}
+lambdas_conv <- c(1, 0.5, 0.1, 0.01, 0.001)
+tab_conv <- data.frame(
+  lambda = lambdas_conv,
+  m = floor(t_opt / lambdas_conv),
+  ecart_max = sapply(lambdas_conv, function(lam)
+    max(abs(predict_beta(fit_trva, Phi_te,
+                         beta_discrete(fit_trva, lam, floor(t_opt / lam))) - pred_inf))))
+
+show_table(tab_conv, "Convergence vers la limite à t = t* : max |F^lambda - F_t| (test)", digits = 3)
+```
+
+## Boucle de boosting vs formule fermée (Prop. 2.2)
+
+Dernière vérification : on **implémente le boosting à la main** (résidus → ridge → mise à jour, répété $m$ fois) et on vérifie qu'on retrouve exactement les coefficients de la formule fermée. L'écart doit être de l'ordre de l'erreur numérique (~$10^{-12}$ ou moins). Cela valide l'ensemble du code linéaire.
+
+```{r check-loop}
+boost_loop <- function(Phi, y, nu, lambda, m) {
+  P    <- solve(crossprod(Phi) + nu * diag(ncol(Phi)), t(Phi))   # opérateur ridge
+  yt   <- y - mean(y)
+  beta <- numeric(ncol(Phi))
+  for (k in seq_len(m))                                          # une itération de boosting :
+    beta <- beta + lambda * as.numeric(P %*% (yt - Phi %*% beta))  #   ajuster les résidus, ajouter lambda * ajustement
+  beta
+}
+
+ecart <- max(abs(boost_loop(Phi[tr, ], y[tr], fit_tr$nu, 0.1, 50) -
+                 beta_discrete(fit_tr, 0.1, 50)))
+
+show_table(data.frame(lambda = 0.1, m = 50, ecart_max = ecart),
+           "Vérification : boucle de boosting vs formule fermée", digits = 3)
+```
+
+# Conclusion
+
+* Le **boosting simple** (arbres ou linéaire) dépend de deux hyperparamètres liés ($\lambda$, $m$) ; on constate que seul le produit $t = \lambda m$ compte vraiment quand $\lambda$ est petit.
+* Le **boosting infinitésimal** supprime le choix de $\lambda$ : il n'y a plus qu'un paramètre continu $t$, choisi par validation, et le calcul est bien moins coûteux (une SVD, puis des formules explicites).
+* Les diagnostics confirment la théorie : convergence du discret vers la limite quand $\lambda \to 0$, et accord entre la boucle de boosting et la formule fermée.
