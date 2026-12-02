@@ -171,24 +171,52 @@ print(dm_tab, digits = 3)
 ## Two-sided version (if you just want "different or not"):
 dm.test(err[["EWMA 0.94"]], err[["ARMA(1,1)"]], h = 1, power = 2)
 
-## ---- Figure for the slides -----------------------------------------
-plot_fc <- function() {
+## ---- Figure for the slides (3 panels, ARMA-specific) ---------------
+## (b) robust residual ACF  -> the model is adequate (link to Ljung-Box)
+## (a) test-set forecast vs realised volatility
+## (c) cumulative gain in squared error vs the train mean -> where the
+##     RMSE gain comes from (link to RMSE / Diebold-Mariano)
+plot_summary <- function() {
+  layout(matrix(c(2, 2, 1, 3), 2, byrow = TRUE))   # (a) on top, (b) and (c) below
   par(mar = c(4, 4.5, 3, 1))
+
+  # (b) robust residual autocorrelations with robust 95% bands
+  plot(r11$lag, r11$rho, type = "h", lwd = 2, xlab = "lag", ylab = "autocorrelation",
+       ylim = range(c(r11$rho, 1.96 * r11$se, -1.96 * r11$se)),
+       main = "(b) Residual check: robust ACF of ARMA(1,1) residuals")
+  lines(r11$lag,  1.96 * r11$se, lty = 2, col = "red")
+  lines(r11$lag, -1.96 * r11$se, lty = 2, col = "red")
+  abline(h = 0)
+  legend("topleft", sprintf("robust joint test: p = %.2f",
+         pchisq(sum(r11$z[1:20]^2), df = 18, lower.tail = FALSE)), bty = "n", cex = 0.9)
+
+  # (a) forecast vs realised on the test set
   rm22 <- as.numeric(stats::filter(v_te, rep(1 / 22, 22), sides = 2))
-  plot(test$date, v_te, type = "l", col = "grey80", xlab = "", ylab = PROXY,
+  plot(test$date, v_te, type = "l", col = "grey85", xlab = "", ylab = PROXY,
        ylim = c(0, quantile(v_te, 0.995)),
-       main = "Test set: one-day-ahead volatility forecasts")
+       main = "(a) Test set 2019-2026: one-day-ahead ARMA(1,1) forecast")
   lines(test$date, rm22, lwd = 1.5)
-  lines(test$date, f_ewma, col = "steelblue", lwd = 1.2)
   lines(test$date, f_arma11, col = "red", lwd = 1.3)
-  legend("topright", c("Realised (daily)", "Realised (22-day mean)", "EWMA 0.94", "ARMA(1,1)"),
-         col = c("grey70", "black", "steelblue", "red"), lwd = c(1, 1.5, 1.2, 1.3),
-         bty = "n", cex = 0.85)
+  abline(h = mean(v_tr), lty = 3, col = "grey40")
+  legend("topright", c("Realised (daily)", "Realised (22-day mean)",
+                       "ARMA(1,1) forecast", "Train mean"),
+         col = c("grey75", "black", "red", "grey40"), lty = c(1, 1, 1, 3),
+         lwd = c(1, 1.5, 1.3, 1), bty = "n", cex = 0.85)
+
+  # (c) cumulative squared-error gain over the constant forecast
+  gain <- cumsum(err[["Train mean"]]^2 - err[["ARMA(1,1)"]]^2)
+  plot(test$date, gain, type = "l", lwd = 1.5, col = "darkgreen", xlab = "",
+       ylab = "cumulative gain", main = sprintf(
+       "(c) Cumulative gain in squared error vs train mean\n(RMSE %.1f%% lower, DM p = %.1g)",
+       100 * (1 - rmse(err[["ARMA(1,1)"]]) / rmse(err[["Train mean"]])),
+       dm_tab$p_value[dm_tab$benchmark == "Train mean" & dm_tab$model == "ARMA(1,1)"]))
+  abline(h = 0, lty = 2)
+  layout(1)
 }
-plot_fc()
-png(sprintf("Figures/arma_volatility_test_%s.png", PROXY),
-    width = 12, height = 5.5, units = "in", res = 200)
-plot_fc(); dev.off()
+plot_summary()
+png(sprintf("Figures/arma_volatility_%s.png", PROXY),
+    width = 13.33, height = 7.5, units = "in", res = 200)
+plot_summary(); dev.off()
 
 ## =====================================================================
 ## B. Control: AR(1) on the changes d_bps vs random walk (zero change)
