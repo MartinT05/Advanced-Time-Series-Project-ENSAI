@@ -114,6 +114,64 @@ pchisq(sum(r11$z[1:20]^2), df = 20 - 2, lower.tail = FALSE)   # approx. joint te
 acf(e11, lag.max = 60, main = "ACF of ARMA(1,1) residuals")
 
 ## =====================================================================
+## A4b. Which type of noise? strong / semi-strong / weak
+## =====================================================================
+## Done AFTER the model is chosen, on its residuals. A4 showed they are
+## uncorrelated, so the noise is at least WEAK. Can we say more?
+suppressPackageStartupMessages({ library(lmtest); library(sandwich) })
+
+## (1) Strong (i.i.d.)? McLeod-Li = Ljung-Box on the SQUARED residuals.
+Box.test(e11^2, lag = 10, type = "Ljung-Box")
+Box.test(e11^2, lag = 20, type = "Ljung-Box")
+## p < 0.001 -> the size of the errors clusters -> NOT strong.
+
+## (2) Semi-strong (martingale difference)? Then nothing from the past can
+## predict e_t, not even nonlinear functions. Robust Wald test on lags.
+X  <- embed(e11, 6)                     # col 1 = e_t, cols 2:6 = e_{t-1..t-5}
+et <- X[, 1]
+waldtest(lm(et ~ 1), lm(et ~ I(X[, -1]^2)),        # lagged squares
+         vcov = function(m) vcovHC(m, type = "HC1"))
+waldtest(lm(et ~ 1), lm(et ~ abs(X[, -1])),        # lagged absolute values
+         vcov = function(m) vcovHC(m, type = "HC1"))
+## Squares: p ~ 0.001 (even stronger without the Volcker years);
+## absolute values: p ~ 0.6. Some nonlinear predictability remains
+## -> NOT semi-strong -> the noise is WEAK: this is a weak ARMA.
+
+## (3) Valid inference under weak noise: HAC sandwich J^-1 I J^-1
+## (Francq & Zakoian, 1998). I = long-run (Newey-West) variance of the
+## score, J = mean outer product of the residual derivatives.
+weak_arma11_se <- function(m, x) {
+  b <- coef(m); phi <- b["ar1"]; th <- b["ma1"]; mu <- b["intercept"]
+  y <- x - mu; n <- length(y)
+  e <- dphi <- dth <- dmu <- numeric(n)
+  for (t in 2:n) {                       # residuals and their derivatives
+    e[t]    <- y[t] - phi * y[t - 1] - th * e[t - 1]
+    dphi[t] <- -y[t - 1] - th * dphi[t - 1]
+    dth[t]  <- -e[t - 1] - th * dth[t - 1]
+    dmu[t]  <- -(1 - phi) - th * dmu[t - 1]
+  }
+  D <- cbind(ar1 = dphi, ma1 = dth, intercept = dmu)[-1, ]
+  e <- e[-1]; n <- length(e)
+  S <- D * e                             # score of the least-squares criterion
+  J <- crossprod(D) / n
+  L <- floor(4 * (n / 100)^(2 / 9))      # Newey-West bandwidth
+  I <- crossprod(S) / n
+  for (l in 1:L) {
+    G <- crossprod(S[-(1:l), ], S[1:(n - l), ]) / n
+    I <- I + (1 - l / (L + 1)) * (G + t(G))
+  }
+  V <- solve(J) %*% I %*% solve(J) / n
+  out <- data.frame(estimate = b[colnames(D)],
+                    se_classical = sqrt(diag(m$var.coef))[colnames(D)],
+                    se_HAC_weak  = sqrt(diag(V)))
+  out$t_HAC <- out$estimate / out$se_HAC_weak
+  out
+}
+se_tab <- weak_arma11_se(m11, v_tr)
+print(se_tab, digits = 3)
+## HAC s.e. are ~2.5x the classical ones; phi and theta stay very significant.
+
+## =====================================================================
 ## A5. One-day-ahead forecasts on the TEST set
 ## =====================================================================
 ## Parameters are estimated on the TRAIN set only and then frozen.
