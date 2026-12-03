@@ -21,7 +21,13 @@ test$date <- as.Date(test$date, format = "%m/%d/%Y")
 real <- data.frame(date = test$date, v = test$v)
 
 ## ---- 2. Read every forecast file --------------------------------------
-files <- list.files("Forecasts", pattern = "\\.csv$", full.names = TRUE)
+cat("Working directory:", getwd(), "\n")
+files <- list.files("Forecasts", pattern = "\\.csv$", full.names = TRUE, recursive = TRUE)
+if (length(files) == 0)
+  stop("No forecast files found in '", file.path(getwd(), "Forecasts"), "'.\n",
+       "Unzip Forecasts.zip in the project root (the folder that contains 'Data Files'),\n",
+       "so that you get Forecasts/ARMA.csv, Forecasts/FARIMA.csv, ...")
+cat("Forecast files found:", basename(files), "\n")
 fc <- lapply(files, function(f) {
   d <- read.csv(f); d$date <- as.Date(d$date)
   setNames(d[, c("date", "forecast")], c("date", sub("\\.csv$", "", basename(f))))
@@ -93,13 +99,13 @@ best_set <- c(best, vs_best$model[vs_best$in_best_set])
 png("Figures/model_ranking.png", width = 10, height = 4.6, units = "in", res = 200)
 par(mar = c(4.2, 13, 1, 1), cex.axis = 1.05)
 a <- acc[rev(seq_len(nrow(acc))), ]
-cols <- ifelse(a$model %in% best_set, "firebrick", "grey60")
+cols <- ifelse(a$model %in% best_set, "#3333B2", "grey60")
 bp <- barplot(100 * a$R2_oos, names.arg = nice(a$model), horiz = TRUE, las = 1, col = cols,
               border = NA, xlim = c(0, 14.5),
               xlab = "Reduction in squared forecast error vs train mean (%)")
 text(100 * a$R2_oos + 0.15, bp, sprintf("RMSE %.1f", a$RMSE), adj = 0, cex = 0.95)
 legend("bottomright", c("not significantly worse than the best (DM, Holm)", "significantly worse"),
-       fill = c("firebrick", "grey60"), border = NA, bty = "n", cex = 0.95)
+       fill = c("#3333B2", "grey60"), border = NA, bty = "n", cex = 0.95)
 dev.off()
 
 ## (b) pairwise DM p-values: only significant pairs (p < 5%) are coloured
@@ -107,8 +113,8 @@ png("Figures/dm_comparison.png", width = 9, height = 6.5, units = "in", res = 20
 par(mar = c(10, 12, 3, 1))
 Pm <- P[rev(ord), ord]
 Z  <- ifelse(is.na(Pm), NA, ifelse(Pm < 0.05, 1, 0))
-image(1:K, 1:K, t(Z), col = c("white", "#f4a6a6"), zlim = c(0, 1), axes = FALSE,
-      xlab = "", ylab = "", main = "Pairwise Diebold-Mariano p-values (red: p < 0.05)")
+image(1:K, 1:K, t(Z), col = c("white", "#B8B8E6"), zlim = c(0, 1), axes = FALSE,
+      xlab = "", ylab = "", main = "Pairwise Diebold-Mariano p-values (blue: p < 0.05)")
 axis(1, 1:K, nice(ord), las = 2, cex.axis = 0.9); axis(2, 1:K, nice(rev(ord)), las = 1, cex.axis = 0.9)
 abline(h = 0.5 + 0:K, v = 0.5 + 0:K, col = "grey85")
 for (i in 1:K) for (j in 1:K) if (!is.na(Pm[j, i]))
